@@ -37,7 +37,10 @@ jobs:
           if ((git rev-parse HEAD).Trim() -ne '2ce96c6c9b81461fbf62f03001f3537614fa222b') { throw 'Unexpected source' }
           node --version
           npm install --global pnpm@11.20.0
-          pnpm --version
+          Set-Location (Join-Path $src 'apps/cua-spaces-desktop')
+          $pnpmVersion = pnpm --version
+          Write-Host "pnpm version: $pnpmVersion"
+          if ($pnpmVersion.Trim() -ne '11.20.0') { throw 'Expected the desktop package pinned pnpm' }
           go version
           rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
           rustup target add aarch64-pc-windows-msvc wasm32-unknown-unknown --toolchain 1.97.1
@@ -70,7 +73,7 @@ jobs:
           git diff --stat
           git diff -- package.json
           $allowed = @('apps/cua-spaces-desktop/package.json','apps/cua-spaces-desktop/pnpm-lock.yaml')
-          $changed = @(git diff --name-only --no-relative)
+          $changed = @(git diff --name-only --no-relative --ignore-submodules=all)
           $unexpected = @($changed | Where-Object { $_ -notin $allowed })
           if ($unexpected.Count -ne 0 -or $changed.Count -ne 2) { throw "Unexpected changed files: $($changed -join ', ')" }
           Write-Host "Candidate package SHA256: $((Get-FileHash package.json -Algorithm SHA256).Hash)"
