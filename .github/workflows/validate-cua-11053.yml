@@ -1,0 +1,65 @@
+name: Cua 11053 Windows lock validation
+on:
+  push:
+    branches: [validation/cua-11053-windows-lock]
+permissions:
+  contents: read
+jobs:
+  lock-test:
+    if: github.repository == 'gentlelius/cua'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      CUA_TELEMETRY: "0"
+      DO_NOT_TRACK: "1"
+      CARGO_NET_RETRY: "5"
+      CARGO_HTTP_TIMEOUT: "120"
+    steps:
+      - name: Fetch pinned public upstream
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          Write-Host "Native runner architecture: $arch"
+          if ($arch -ne 'X64') { throw "Expected Windows x64" }
+          $src = Join-Path $env:RUNNER_TEMP 'cua11053'
+          git init $src
+          if ($LASTEXITCODE -ne 0) { throw "git init failed" }
+          Set-Location $src
+          git fetch --no-tags --depth=1 https://github.com/trycua/cua.git 2ce96c6c9b81461fbf62f03001f3537614fa222b
+          if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
+          if ((git rev-parse HEAD).Trim() -ne '2ce96c6c9b81461fbf62f03001f3537614fa222b') { throw 'Unexpected source' }
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed' }
+          rustc +1.97.1 -Vv
+      - name: Prove upstream audit failure, then fix and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          Set-Location (Join-Path $env:RUNNER_TEMP 'cua11053/libs/cua')
+          $log = Join-Path $env:RUNNER_TEMP 'cua11053-baseline.txt'
+          cargo +1.97.1 test --locked -p cua-host provided::tests::audit_chains_and_detects_edits -- --exact --nocapture 2>&1 | Tee-Object -FilePath $log
+          $baseline = $LASTEXITCODE
+          Write-Host "Baseline cargo exit: $baseline"
+          $raw = Get-Content -Raw $log
+          if ($baseline -eq 0 -or $raw -notmatch 'test provided::tests::audit_chains_and_detects_edits \.\.\. FAILED' -or $raw -notmatch '(Access is denied|os error 5)') { throw 'Baseline did not reproduce the expected Windows lock error; do not claim a verified fix.' }
+          $path = 'crates/cua-host/src/provided.rs'
+          $source = Get-Content -Raw $path
+          $old = 'std::fs::File::options().create(true).append(true),'
+          if ([regex]::Matches($source, [regex]::Escape($old)).Count -ne 1) { throw 'Unexpected source shape' }
+          $newline = if ($source.Contains("`r`n")) { "`r`n" } else { "`n" }
+          $new = "// Windows File::lock rejects an append-only handle. Never truncate the$($newline)        // shared lock file; the audit log itself remains append-only.$($newline)        std::fs::File::options().create(true).read(true).append(true),"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) $path),$source.Replace($old,$new),[System.Text.UTF8Encoding]::new($false))
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid diff' }
+          git diff -- $path
+          cargo +1.97.1 test --locked -p cua-host provided::tests -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate tests failed' }
+          cargo +1.97.1 fmt -p cua-host -- --check
+          if ($LASTEXITCODE -ne 0) { throw 'Format check failed' }
+          cargo +1.97.1 clippy --locked -p cua-host --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Clippy failed' }
+          Write-Host 'Native Windows audit lock regression and related checks passed.'
