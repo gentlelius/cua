@@ -1,49 +1,134 @@
-name: Cua 10909 ARM64 installer baseline
+name: Cua 10909 native ARM64 candidate installation
 on:
   push:
     branches: [validation/cua-10909-arm64-baseline]
 permissions:
   contents: read
 jobs:
-  installer:
+  build-install:
     if: github.repository == 'gentlelius/cua'
     runs-on: windows-11-arm
-    timeout-minutes: 15
+    timeout-minutes: 180
     env:
       CUA_TELEMETRY: "0"
+      CUA_TELEMETRY_ENABLED: "false"
       DO_NOT_TRACK: "1"
+      CUA_SPACES_ARCHS: arm64
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      CARGO_BUILD_JOBS: "4"
+      CARGO_NET_RETRY: "5"
+      CARGO_HTTP_TIMEOUT: "120"
+      RUSTUP_TOOLCHAIN: "1.97.1"
+      GOTOOLCHAIN: auto
     steps:
-      - name: Reproduce on native Windows ARM64
+      - name: Fetch exact public main and install pinned tooling
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
           Write-Host "Native runner architecture: $arch"
-          if ($arch -ne 'Arm64') { throw 'Expected native Arm64' }
-          $url = 'https://github.com/trycua/cua/releases/download/cua-spaces-v0.46.16/cua-spaces-0.46.16-windows-arm64-setup.exe'
-          $sha256 = 'f102a57b1b2a23131d98d5b11660cc1e6859378df93ea29ca719968f8d1357b7'
-          $setup = Join-Path $env:RUNNER_TEMP 'cua-spaces-0.46.16-windows-arm64-setup.exe'
+          if ($arch -ne 'Arm64') { throw 'Expected native Windows Arm64' }
+          $src = Join-Path $env:RUNNER_TEMP 'cua10909-candidate'
+          git init $src
+          Set-Location $src
+          git fetch --no-tags --depth=1 https://github.com/trycua/cua.git 2ce96c6c9b81461fbf62f03001f3537614fa222b
+          git checkout --detach FETCH_HEAD
+          if ((git rev-parse HEAD).Trim() -ne '2ce96c6c9b81461fbf62f03001f3537614fa222b') { throw 'Unexpected source' }
+          node --version
+          npm install --global pnpm@11.20.0
+          pnpm --version
+          go version
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+          rustup target add aarch64-pc-windows-msvc wasm32-unknown-unknown --toolchain 1.97.1
+          rustc -Vv
+          $protoc = Join-Path $env:RUNNER_TEMP 'protoc-29.6'
+          $zip = Join-Path $env:RUNNER_TEMP 'protoc-29.6-win64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/protocolbuffers/protobuf/releases/download/v29.6/protoc-29.6-win64.zip' -OutFile $zip
+          Write-Host "protoc SHA256: $((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash)"
+          Expand-Archive -LiteralPath $zip -DestinationPath $protoc
+          $protocExe = Join-Path $protoc 'bin/protoc.exe'
+          & $protocExe --version
+          "PROTOC=$protocExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PROTOC_INCLUDE=$(Join-Path $protoc 'include')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $protoc 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          cargo install wasm-bindgen-cli --version 0.2.126 --locked
+          wasm-bindgen --version
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'cua10909-target')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Update only electron-builder and verify frozen dependency resolution
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location (Join-Path $env:RUNNER_TEMP 'cua10909-candidate/apps/cua-spaces-desktop')
+          $before = node -p "require('./package.json').devDependencies['electron-builder']"
+          if ($before.Trim() -ne '26.15.3') { throw "Unexpected upstream electron-builder: $before" }
+          pnpm add --save-dev --save-exact --lockfile-only electron-builder@26.15.6
+          $after = node -p "require('./package.json').devDependencies['electron-builder']"
+          if ($after.Trim() -ne '26.15.6') { throw "Unexpected candidate electron-builder: $after" }
+          git diff --check
+          git diff --stat
+          git diff -- package.json
+          $allowed = @('apps/cua-spaces-desktop/package.json','apps/cua-spaces-desktop/pnpm-lock.yaml')
+          $changed = @(git diff --name-only --no-relative)
+          $unexpected = @($changed | Where-Object { $_ -notin $allowed })
+          if ($unexpected.Count -ne 0 -or $changed.Count -ne 2) { throw "Unexpected changed files: $($changed -join ', ')" }
+          Write-Host "Candidate package SHA256: $((Get-FileHash package.json -Algorithm SHA256).Hash)"
+          Write-Host "Candidate lockfile SHA256: $((Get-FileHash pnpm-lock.yaml -Algorithm SHA256).Hash)"
+          pnpm install --frozen-lockfile
+          pnpm exec electron-builder --version
+          git hash-object --path=apps/cua-spaces-desktop/package.json package.json
+          git hash-object --path=apps/cua-spaces-desktop/pnpm-lock.yaml pnpm-lock.yaml
+      - name: Build the real native layer and shared web UI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $src = Join-Path $env:RUNNER_TEMP 'cua10909-candidate'
+          Set-Location (Join-Path $src 'apps/cua-spaces-desktop')
+          pnpm native -- --target aarch64-pc-windows-msvc
+          $native = 'native/win32-arm64'
+          foreach ($file in @('cua.exe','cua-netgw.exe','cua_spaces_ffi.dll','cua_node_runtime.node')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $native $file) -PathType Leaf)) { throw "Native build omitted $file" }
+          }
+          Set-Location (Join-Path $src 'apps/cua-spaces-web')
+          pnpm install --frozen-lockfile
+          pnpm build
+          if (-not (Test-Path 'dist/index.html')) { throw 'Web bundle missing' }
+      - name: Build unsigned project installer and verify all ten installed files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location (Join-Path $env:RUNNER_TEMP 'cua10909-candidate/apps/cua-spaces-desktop')
           $root = Join-Path $env:LOCALAPPDATA 'Programs/cua-spaces'
-          if (Test-Path -LiteralPath $root) { throw 'Expected a clean install directory' }
-          Invoke-WebRequest -Uri $url -OutFile $setup
-          $digest = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Host "Downloaded SHA256: $digest"
-          if ($digest -ne $sha256) { throw 'Release digest mismatch' }
-          $sig = Get-AuthenticodeSignature -LiteralPath $setup
-          if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate) { throw 'Invalid installer signature' }
-          $signer = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
-          Write-Host "Signature status: $($sig.Status); signer: $signer"
-          if ($signer -ne 'Cua AI, Inc.') { throw 'Unexpected installer signature' }
+          if (Test-Path -LiteralPath $root) { throw 'Expected clean install directory' }
+          pnpm dist:win
+          $unpacked = 'dist/win-arm64-unpacked'
+          $files = @('Cua Spaces.exe','d3dcompiler_47.dll','dxcompiler.dll','dxil.dll','ffmpeg.dll','vk_swiftshader.dll','vulkan-1.dll','resources/native/cua.exe','resources/native/cua-netgw.exe','resources/native/cua_spaces_ffi.dll')
+          foreach ($name in $files) {
+            if (-not (Test-Path -LiteralPath (Join-Path $unpacked $name) -PathType Leaf)) { throw "Build did not include $name" }
+          }
+          $setups = @(Get-ChildItem -LiteralPath 'dist' -Filter 'Cua-Spaces-Setup-*-arm64.exe' -File)
+          if ($setups.Count -ne 1) { throw "Expected exactly one ARM64 setup, found $($setups.Count)" }
+          $setup = $setups[0].FullName
+          Write-Host "Unsigned candidate installer SHA256: $((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash)"
           $proc = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
           Write-Host "Installer exit code: $($proc.ExitCode)"
           if ($proc.ExitCode -ne 0) { throw "Installer failed: $($proc.ExitCode)" }
-          $files = @('Cua Spaces.exe','d3dcompiler_47.dll','dxcompiler.dll','dxil.dll','ffmpeg.dll','vk_swiftshader.dll','vulkan-1.dll','resources/native/cua.exe','resources/native/cua-netgw.exe','resources/native/cua_spaces_ffi.dll')
-          $missing = @()
           foreach ($name in $files) {
             $file = Join-Path $root $name
-            if (Test-Path -LiteralPath $file -PathType Leaf) { Write-Host "PRESENT $name" }
-            else { Write-Host "MISSING $name"; $missing += $name }
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "MISSING $name" }
+            $installedHash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            $buildHash = (Get-FileHash -LiteralPath (Join-Path $unpacked $name) -Algorithm SHA256).Hash
+            if ($installedHash -ne $buildHash) { throw "CONTENT MISMATCH $name" }
+            Write-Host "PRESENT and SHA256 matches unpacked build: $name"
           }
-          Write-Host "Missing count: $($missing.Count) of $($files.Count)"
-          if ($missing.Count -ne 0) { throw 'Installer exited successfully but required files are missing' }
-          Write-Host 'All ten required files installed.'
+          Write-Host 'PASS: all ten required files match the actual native ARM64 project build. No artifacts published; no app launch requested.'
+      - name: Run desktop package regression tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location (Join-Path $env:RUNNER_TEMP 'cua10909-candidate/apps/cua-spaces-desktop')
+          pnpm test
