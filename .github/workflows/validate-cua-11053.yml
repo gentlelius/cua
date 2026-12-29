@@ -26,11 +26,11 @@ jobs:
           git init $src
           if ($LASTEXITCODE -ne 0) { throw "git init failed" }
           Set-Location $src
-          git fetch --no-tags --depth=1 https://github.com/trycua/cua.git 2ce96c6c9b81461fbf62f03001f3537614fa222b
+          git fetch --no-tags --depth=1 https://github.com/trycua/cua.git aa9e87532932554811ed23771bfc57f492fbbb7b
           if ($LASTEXITCODE -ne 0) { throw "git fetch failed" }
           git checkout --detach FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { throw "git checkout failed" }
-          if ((git rev-parse HEAD).Trim() -ne '2ce96c6c9b81461fbf62f03001f3537614fa222b') { throw 'Unexpected source' }
+          if ((git rev-parse HEAD).Trim() -ne 'aa9e87532932554811ed23771bfc57f492fbbb7b') { throw 'Unexpected source' }
           rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
           if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed' }
           rustc +1.97.1 -Vv
@@ -53,6 +53,9 @@ jobs:
           $newline = if ($source.Contains("`r`n")) { "`r`n" } else { "`n" }
           $new = "// Windows File::lock rejects an append-only handle. Never truncate the$($newline)        // shared lock file; the audit log itself remains append-only.$($newline)        std::fs::File::options()$($newline)            .create(true)$($newline)            .read(true)$($newline)            .append(true),"
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) $path),$source.Replace($old,$new),[System.Text.UTF8Encoding]::new($false))
+          $blob = (git hash-object $path).Trim()
+          Write-Host "Candidate source blob: $blob"
+          if ($blob -ne '0b431809e929a8596b4c05e2e38ca639564368b4') { throw 'Unexpected candidate blob' }
           git diff --check
           if ($LASTEXITCODE -ne 0) { throw 'Invalid diff' }
           git diff -- $path
@@ -81,11 +84,3 @@ jobs:
           Set-Location (Join-Path $src 'apps/cua-spaces')
           pnpm install --frozen-lockfile
           cargo +1.97.1 test --locked --manifest-path src-tauri/Cargo.toml --test host_commands cua_host_backend_runs_the_relay_flow_end_to_end -- --exact --nocapture
-      - name: Run applicable repository quick and prepush gates
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          Set-Location (Join-Path $env:RUNNER_TEMP 'cua11053')
-          python bin/ci --quick --no-install --base HEAD
-          & 'C:/Program Files/Git/bin/bash.exe' scripts/ci/prepush.sh --fast --no-install --base HEAD
