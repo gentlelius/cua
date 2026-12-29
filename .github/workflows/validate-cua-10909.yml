@@ -1,0 +1,49 @@
+name: Cua 10909 ARM64 installer baseline
+on:
+  push:
+    branches: [validation/cua-10909-arm64-baseline]
+permissions:
+  contents: read
+jobs:
+  installer:
+    if: github.repository == 'gentlelius/cua'
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    env:
+      CUA_TELEMETRY: "0"
+      DO_NOT_TRACK: "1"
+    steps:
+      - name: Reproduce on native Windows ARM64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          Write-Host "Native runner architecture: $arch"
+          if ($arch -ne 'Arm64') { throw 'Expected native Arm64' }
+          $url = 'https://github.com/trycua/cua/releases/download/cua-spaces-v0.46.16/cua-spaces-0.46.16-windows-arm64-setup.exe'
+          $sha256 = 'f102a57b1b2a23131d98d5b11660cc1e6859378df93ea29ca719968f8d1357b7'
+          $setup = Join-Path $env:RUNNER_TEMP 'cua-spaces-0.46.16-windows-arm64-setup.exe'
+          $root = Join-Path $env:LOCALAPPDATA 'Programs/cua-spaces'
+          if (Test-Path -LiteralPath $root) { throw 'Expected a clean install directory' }
+          Invoke-WebRequest -Uri $url -OutFile $setup
+          $digest = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Downloaded SHA256: $digest"
+          if ($digest -ne $sha256) { throw 'Release digest mismatch' }
+          $sig = Get-AuthenticodeSignature -LiteralPath $setup
+          if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate) { throw 'Invalid installer signature' }
+          $signer = $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
+          Write-Host "Signature status: $($sig.Status); signer: $signer"
+          if ($signer -ne 'Cua AI, Inc.') { throw 'Unexpected installer signature' }
+          $proc = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          Write-Host "Installer exit code: $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) { throw "Installer failed: $($proc.ExitCode)" }
+          $files = @('Cua Spaces.exe','d3dcompiler_47.dll','dxcompiler.dll','dxil.dll','ffmpeg.dll','vk_swiftshader.dll','vulkan-1.dll','resources/native/cua.exe','resources/native/cua-netgw.exe','resources/native/cua_spaces_ffi.dll')
+          $missing = @()
+          foreach ($name in $files) {
+            $file = Join-Path $root $name
+            if (Test-Path -LiteralPath $file -PathType Leaf) { Write-Host "PRESENT $name" }
+            else { Write-Host "MISSING $name"; $missing += $name }
+          }
+          Write-Host "Missing count: $($missing.Count) of $($files.Count)"
+          if ($missing.Count -ne 0) { throw 'Installer exited successfully but required files are missing' }
+          Write-Host 'All ten required files installed.'
