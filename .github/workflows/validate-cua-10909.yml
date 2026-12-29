@@ -1,22 +1,27 @@
-name: Cua 10909 compare upstream package tests on Windows ARM64
+name: Cua 10909 compare native host-bridge test with both builder versions
 on:
   push:
     branches: [validation/cua-10909-arm64-baseline]
 permissions:
   contents: read
 jobs:
-  baseline-package-tests:
+  build-install:
     if: github.repository == 'gentlelius/cua'
     runs-on: windows-11-arm
-    timeout-minutes: 20
+    timeout-minutes: 120
     env:
       CUA_TELEMETRY: "0"
       CUA_TELEMETRY_ENABLED: "false"
       DO_NOT_TRACK: "1"
       CUA_SPACES_ARCHS: arm64
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      CARGO_BUILD_JOBS: "4"
+      CARGO_NET_RETRY: "5"
+      CARGO_HTTP_TIMEOUT: "120"
+      RUSTUP_TOOLCHAIN: "1.97.1"
+      GOTOOLCHAIN: auto
     steps:
-      - name: Test the exact upstream package without dependency changes
+      - name: Fetch exact public main and install pinned tooling
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -33,8 +38,57 @@ jobs:
           node --version
           npm install --global pnpm@11.20.0
           Set-Location (Join-Path $src 'apps/cua-spaces-desktop')
-          pnpm --version
-          if ((node -p "require('./package.json').devDependencies['electron-builder']").Trim() -ne '26.15.3') { throw 'Unexpected original dependency' }
+          $pnpmVersion = pnpm --version
+          Write-Host "pnpm version: $pnpmVersion"
+          if ($pnpmVersion.Trim() -ne '11.20.0') { throw 'Expected the desktop package pinned pnpm' }
+          go version
+          rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
+          rustup target add aarch64-pc-windows-msvc --toolchain 1.97.1
+          rustc -Vv
+          $protoc = Join-Path $env:RUNNER_TEMP 'protoc-29.6'
+          $zip = Join-Path $env:RUNNER_TEMP 'protoc-29.6-win64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/protocolbuffers/protobuf/releases/download/v29.6/protoc-29.6-win64.zip' -OutFile $zip
+          Write-Host "protoc SHA256: $((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash)"
+          Expand-Archive -LiteralPath $zip -DestinationPath $protoc
+          $protocExe = Join-Path $protoc 'bin/protoc.exe'
+          & $protocExe --version
+          "PROTOC=$protocExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PROTOC_INCLUDE=$(Join-Path $protoc 'include')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $protoc 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'cua10909-target')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build the exact upstream native library and test both dependency versions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Set-Location (Join-Path $env:RUNNER_TEMP 'cua10909-candidate/apps/cua-spaces-desktop')
           pnpm install --frozen-lockfile
-          pnpm exec electron-builder --version
-          pnpm test
+          pnpm native -- --target aarch64-pc-windows-msvc
+          $native = 'native/win32-arm64'
+          if (-not (Test-Path (Join-Path $native 'cua_spaces_ffi.dll'))) { throw 'Native library not built' }
+          $before = node -p "require('./package.json').devDependencies['electron-builder']"
+          if ($before.Trim() -ne '26.15.3') { throw 'Expected baseline builder' }
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log1 = Join-Path $env:RUNNER_TEMP 'baseline-host-bridge.log'
+          pnpm exec vitest run test/host-bridge.test.ts -t "New Space's" 2>&1 | Tee-Object -FilePath $log1
+          $exit1 = $LASTEXITCODE
+          Write-Host "Baseline host-bridge exit: $exit1"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm add --save-dev --save-exact --lockfile-only electron-builder@26.15.6
+          pnpm install --frozen-lockfile
+          if ((git hash-object package.json).Trim() -ne 'f756cb6b88963179cc3870ec45d9f0031343aea2') { throw 'Candidate manifest differs' }
+          if ((git hash-object pnpm-lock.yaml).Trim() -ne '21cd3d92bc817a2e56d1fa2e4050250f65ac22eb') { throw 'Candidate lock differs' }
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log2 = Join-Path $env:RUNNER_TEMP 'candidate-host-bridge.log'
+          pnpm exec vitest run test/host-bridge.test.ts -t "New Space's" 2>&1 | Tee-Object -FilePath $log2
+          $exit2 = $LASTEXITCODE
+          Write-Host "Candidate host-bridge exit: $exit2"
+          $l1 = Get-Content -Raw $log1
+          $l2 = Get-Content -Raw $log2
+          if ($exit1 -ne 0 -and $exit2 -ne 0 -and $l1 -match "expected undefined to be 'builtin'" -and $l2 -match "expected undefined to be 'builtin'") {
+            Write-Host 'COMPARE PASS: same original Mac-only test assertion fails under Windows for BOTH packager versions.'
+          } elseif ($exit1 -eq 0 -and $exit2 -eq 0 -and $l1 -match '1 passed' -and $l2 -match '1 passed') {
+            Write-Host 'COMPARE PASS: the same test passes under both versions.'
+          } else {
+            throw 'Baseline/candidate host-bridge outcome differs or test did not execute.'
+          }
